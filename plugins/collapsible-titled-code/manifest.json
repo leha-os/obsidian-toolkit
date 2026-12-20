@@ -1,0 +1,10 @@
+{
+  "id": "collapsible-titled-code",
+  "name": "Collapsible Titled Code",
+  "version": "1.2.0",
+  "minAppVersion": "1.0.0",
+  "description": "Auto-collapse long code blocks into compact desktop cards with customizable badges, titles, and notes.",
+  "author": "Your Name",
+  "authorUrl": "https://github.com/YOUR_USERNAME",
+  "isDesktopOnly": false
+}
