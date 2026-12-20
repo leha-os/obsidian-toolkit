@@ -1,4 +1,4 @@
-/* Collapsible Titled Code Plugin Styles */
+/* Collapsible Titled Code Plugin Styles v1.5.0 */
 
 .ccb-container {
   margin: 0.75em 0;
@@ -14,6 +14,11 @@
   border: none !important;
   border-radius: 0 !important;
   box-shadow: none !important;
+}
+
+.ccb-container > pre.ccb-escaped-body {
+  padding: 12px 14px !important;
+  overflow-x: auto;
 }
 
 .ccb-container.ccb-hide-native-copy > pre > .copy-code-button {

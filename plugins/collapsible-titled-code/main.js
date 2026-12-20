@@ -1,7 +1,10 @@
 const { Plugin, PluginSettingTab, Setting, Notice, Modal, TFile } = require("obsidian");
 
 const DEFAULT_SETTINGS = {
-  autoCollapseThreshold: 15,
+  alwaysCollapseAll: true,
+  autoCollapseThreshold: 0,
+  collapseEscapedBlocks: true,
+  collapseUnclosedBlocks: true,
   halfWidthOnDesktop: true,
   showLineCount: true,
   showLanguageBadge: true,
@@ -14,12 +17,12 @@ const DEFAULT_SETTINGS = {
 const PREFIX_REGEX = /^(\s*(?:>\s*)+|\s*[-*+]\s+|\s*\d+\.\s+|\s*)/;
 
 /**
- * Parse opening fence line to extract prefix, fence, lang, badge, title, and note.
- * Supported syntaxes:
- *   ```powershell badge="CLEANUP" title="Temp Remover" note="Run as Admin | Clear C: cache"
- *   ```python title="Script.py"
- *   ```python:Script.py
- *   ```python [Script.py]
+ * Parse an opening code fence line.
+ * Supports:
+ *   - Standard backticks / tildes: ```lang, ~~~~lang
+ *   - Escaped fences: \`\`\`lang, \~\~\~lang
+ *   - Triple single quotes with language/attrs: '''javascript
+ *   - Metadata: badge="...", title="...", note="...", lang:Title, lang [Title]
  */
 function parseFenceLine(rawLine) {
   if (typeof rawLine !== "string" || !rawLine) return null;
@@ -28,11 +31,19 @@ function parseFenceLine(rawLine) {
   const prefix = prefixMatch ? prefixMatch[1] : "";
   const rest = rawLine.slice(prefix.length);
 
-  const fenceMatch = rest.match(/^(`{3,}|~{3,})(.*)$/);
+  // Match backticks, tildes (optionally backslash-escaped), or triple single quotes
+  const fenceMatch = rest.match(/^((?:\\?`){3,}|(?:\\?~){3,}|'{3,})(.*)$/);
   if (!fenceMatch) return null;
 
-  const fence = fenceMatch[1];
+  const rawFence = fenceMatch[1];
+  const fence = rawFence.replace(/\\/g, "");
   let info = (fenceMatch[2] || "").trim();
+
+  // For triple single quotes ('''), require a language or attribute to avoid matching prose
+  if (fence[0] === "'" && !/^[a-zA-Z0-9_+#.-]+/.test(info)) {
+    return null;
+  }
+
   let lang = "";
   let badge = "";
   let title = "";
@@ -77,6 +88,19 @@ function parseFenceLine(rawLine) {
   return { prefix, fence, lang, badge, title, note };
 }
 
+/**
+ * Check if a line closes the currently open fence.
+ * Also handles commented closing fences (e.g., // ```, /* ``` * /, # ```).
+ */
+function isClosingFenceLine(rawLine, fenceChar, fenceLen) {
+  if (typeof rawLine !== "string") return false;
+  let cleaned = rawLine.replace(PREFIX_REGEX, "").trim();
+  cleaned = cleaned.replace(/^(?:\/\/|#|\/\*|<!--)\s*/, "").replace(/\s*(?:\*\/|-->)$/, "").trim();
+  const escapedChar = fenceChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const closeRegex = new RegExp(`^(?:\\\\?${escapedChar}){${fenceLen},}\\s*$`);
+  return closeRegex.test(cleaned);
+}
+
 function escapeAttrValue(val) {
   return (val || "")
     .replace(/\r?\n/g, " | ")
@@ -86,7 +110,7 @@ function escapeAttrValue(val) {
 
 function buildFenceLine(parsed, updates) {
   const prefix = parsed?.prefix || "";
-  const fence = parsed?.fence || "```";
+  const fence = parsed?.fence && parsed.fence[0] !== "'" ? parsed.fence : "```";
   const lang = (updates.lang !== undefined ? updates.lang : parsed?.lang) || "";
   const badge = escapeAttrValue(updates.badge);
   const title = escapeAttrValue(updates.title);
@@ -149,7 +173,6 @@ class EditCodeMetaModal extends Modal {
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("ccb-edit-modal");
-
     contentEl.createEl("h3", { text: "Edit Code Card Metadata" });
 
     let badgeVal = this.currentMeta.badge || "";
@@ -158,16 +181,9 @@ class EditCodeMetaModal extends Modal {
 
     new Setting(contentEl)
       .setName("Badge label")
-      .setDesc(
-        `Custom badge text (leave empty to default to ${(this.currentMeta.lang || "CODE").toUpperCase()}). Syntax highlighting remains unchanged.`
-      )
+      .setDesc(`Custom badge text (defaults to ${(this.currentMeta.lang || "CODE").toUpperCase()}).`)
       .addText((text) => {
-        text
-          .setPlaceholder(this.currentMeta.lang ? this.currentMeta.lang.toUpperCase() : "e.g. NET FIX")
-          .setValue(badgeVal)
-          .onChange((val) => {
-            badgeVal = val;
-          });
+        text.setValue(badgeVal).onChange((v) => (badgeVal = v));
         text.inputEl.style.width = "100%";
       });
 
@@ -175,41 +191,26 @@ class EditCodeMetaModal extends Modal {
       .setName("Title")
       .setDesc("Short title displayed next to the badge.")
       .addText((text) => {
-        text
-          .setPlaceholder("e.g. Clear temp files")
-          .setValue(titleVal)
-          .onChange((val) => {
-            titleVal = val;
-          });
+        text.setValue(titleVal).onChange((v) => (titleVal = v));
         text.inputEl.style.width = "100%";
       });
 
     new Setting(contentEl)
-      .setName("Note (1–2 lines)")
+      .setName("Note (1-2 lines)")
       .setDesc("Optional muted note below the header row. Press Enter for a second line.")
       .addTextArea((text) => {
-        text
-          .setPlaceholder("e.g. Run as Administrator\nRemoves temporary cache folders")
-          .setValue(noteVal)
-          .onChange((val) => {
-            noteVal = val;
-          });
+        text.setValue(noteVal).onChange((v) => (noteVal = v));
         text.inputEl.rows = 3;
         text.inputEl.style.width = "100%";
       });
 
     const btnRow = contentEl.createDiv({ cls: "ccb-modal-actions" });
-
     const cancelBtn = btnRow.createEl("button", { text: "Cancel" });
     cancelBtn.addEventListener("click", () => this.close());
 
     const saveBtn = btnRow.createEl("button", { text: "Save", cls: "mod-cta" });
     saveBtn.addEventListener("click", () => {
-      this.onSave({
-        badge: badgeVal.trim(),
-        title: titleVal.trim(),
-        note: noteVal.trim()
-      });
+      this.onSave({ badge: badgeVal.trim(), title: titleVal.trim(), note: noteVal.trim() });
       this.close();
     });
   }
@@ -248,7 +249,7 @@ function buildHeaderElement({
   chevron.appendChild(createChevronSvg());
   left.appendChild(chevron);
 
-  const badgeText = badge || (lang ? lang.toUpperCase() : "");
+  const badgeText = badge || (lang ? lang.toUpperCase() : "CODE");
   if (settings.showLanguageBadge && badgeText) {
     const langBadge = document.createElement("span");
     langBadge.className = "ccb-lang-badge" + (badge ? " is-custom-badge" : "");
@@ -258,15 +259,13 @@ function buildHeaderElement({
   }
 
   const showTitleText =
-    title || (!badge ? (settings.defaultTitleFallback || (!badgeText ? "Code" : "")) : "");
+    title || (!badge ? (settings.defaultTitleFallback || "") : "");
   if (showTitleText) {
     const titleEl = document.createElement("span");
     titleEl.className = "ccb-title";
     titleEl.textContent = showTitleText;
     titleEl.title = showTitleText;
-    if (!title) {
-      titleEl.classList.add("ccb-title-muted");
-    }
+    if (!title) titleEl.classList.add("ccb-title-muted");
     left.appendChild(titleEl);
   }
 
@@ -340,9 +339,9 @@ function buildHeaderElement({
   if (note) {
     const noteEl = document.createElement("div");
     noteEl.className = "ccb-note";
-    const formattedNote = note.replace(/\s*\|\s*/g, "\n");
-    noteEl.textContent = formattedNote;
-    noteEl.title = formattedNote;
+    const formatted = note.replace(/\s*\|\s*/g, "\n");
+    noteEl.textContent = formatted;
+    noteEl.title = formatted;
     header.appendChild(noteEl);
   }
 
@@ -360,6 +359,16 @@ function buildHeaderElement({
   });
 
   return header;
+}
+
+function shouldAutoCollapse(lineCount, settings, isSpecialBlock = false) {
+  if (settings.alwaysCollapseAll) return true;
+  const threshold = settings.autoCollapseThreshold;
+  if (threshold < 0) return false;
+  if (threshold === 0) return true;
+  if (lineCount >= threshold) return true;
+  if (isSpecialBlock && settings.collapseEscapedBlocks) return true;
+  return false;
 }
 
 function createLivePreviewExtension(plugin) {
@@ -385,7 +394,8 @@ function createLivePreviewExtension(plugin) {
         this.block.note === other.block.note &&
         this.block.lang === other.block.lang &&
         this.block.lineCount === other.block.lineCount &&
-        this.block.from === other.block.from
+        this.block.from === other.block.from &&
+        this.block.to === other.block.to
       );
     }
 
@@ -406,7 +416,14 @@ function createLivePreviewExtension(plugin) {
         collapsed: this.collapsed,
         settings: this.pluginRef.settings,
         onToggle: () => {
-          view.dispatch({ effects: toggleBlockEffect.of(this.block.from) });
+          const sel = view.state.selection.main;
+          const willCollapse = !this.collapsed;
+          const cursorInside = sel.from > this.block.from && sel.from < this.block.to;
+          const trSpec = { effects: toggleBlockEffect.of(this.block.from) };
+          if (willCollapse && cursorInside) {
+            trSpec.selection = { anchor: Math.max(0, this.block.from - 1) };
+          }
+          view.dispatch(trSpec);
         },
         onEdit: () => {
           const modal = new EditCodeMetaModal(
@@ -422,9 +439,7 @@ function createLivePreviewExtension(plugin) {
               const parsed = parseFenceLine(line.text);
               if (!parsed) return;
               const newLine = buildFenceLine(parsed, updates);
-              view.dispatch({
-                changes: { from: line.from, to: line.to, insert: newLine }
-              });
+              view.dispatch({ changes: { from: line.from, to: line.to, insert: newLine } });
             }
           );
           modal.open();
@@ -466,9 +481,7 @@ function createLivePreviewExtension(plugin) {
           codeLines = [];
         }
       } else {
-        const cleaned = text.replace(PREFIX_REGEX, "");
-        const closeRegex = new RegExp(`^${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
-        if (closeRegex.test(cleaned)) {
+        if (isClosingFenceLine(text, fenceChar, fenceLen)) {
           blocks.push({
             from: startFrom,
             to: line.to,
@@ -479,7 +492,8 @@ function createLivePreviewExtension(plugin) {
             title: parsedStart.title,
             note: parsedStart.note,
             lineCount: codeLines.length,
-            rawCode: codeLines.join("\n")
+            rawCode: codeLines.join("\n"),
+            unclosed: false
           });
           inBlock = false;
         } else {
@@ -487,29 +501,39 @@ function createLivePreviewExtension(plugin) {
         }
       }
     }
+
+    // Handle unclosed fenced blocks extending to EOF (e.g., Excalidraw scripts)
+    if (inBlock && plugin.settings.collapseUnclosedBlocks && doc.lines >= startLineNum) {
+      const lastLine = doc.line(doc.lines);
+      blocks.push({
+        from: startFrom,
+        to: lastLine.to,
+        startLine: startLineNum,
+        endLine: doc.lines,
+        lang: parsedStart.lang,
+        badge: parsedStart.badge,
+        title: parsedStart.title,
+        note: parsedStart.note,
+        lineCount: codeLines.length,
+        rawCode: codeLines.join("\n"),
+        unclosed: true
+      });
+    }
+
     return blocks;
   }
 
-  function shouldAutoCollapse(lineCount, settings) {
-    const threshold = settings.autoCollapseThreshold;
-    if (threshold < 0) return false;
-    if (threshold === 0) return true;
-    return lineCount >= threshold;
-  }
-
   function buildDecorations(state, blocks, collapsedMap) {
-    if (!plugin.settings.enableLivePreview) {
-      return Decoration.none;
-    }
+    if (!plugin.settings.enableLivePreview) return Decoration.none;
 
     const builder = new RangeSetBuilder();
     const sel = state.selection.main;
 
     for (const block of blocks) {
       const isCollapsed = collapsedMap.get(block.from) === true;
-      const cursorInside = sel.from >= block.from && sel.to <= block.to;
+      const cursorStrictlyInside = sel.from > block.from && sel.from < block.to;
 
-      if (isCollapsed && !cursorInside) {
+      if (isCollapsed && !cursorStrictlyInside) {
         builder.add(
           block.from,
           block.to,
@@ -530,7 +554,6 @@ function createLivePreviewExtension(plugin) {
         );
       }
     }
-
     return builder.finish();
   }
 
@@ -539,32 +562,28 @@ function createLivePreviewExtension(plugin) {
       const blocks = scanCodeBlocks(state.doc);
       const collapsedMap = new Map();
       for (const b of blocks) {
-        collapsedMap.set(b.from, shouldAutoCollapse(b.lineCount, plugin.settings));
+        collapsedMap.set(b.from, shouldAutoCollapse(b.lineCount, plugin.settings, b.unclosed));
       }
-      return {
-        blocks,
-        collapsedMap,
-        decorations: buildDecorations(state, blocks, collapsedMap)
-      };
+      return { blocks, collapsedMap, decorations: buildDecorations(state, blocks, collapsedMap) };
     },
     update(value, tr) {
       let blocks = value.blocks;
       let collapsedMap = new Map();
 
       for (const [pos, isCollapsed] of value.collapsedMap.entries()) {
-        const mappedPos = tr.changes.mapPos(pos, 1);
-        collapsedMap.set(mappedPos, isCollapsed);
+        collapsedMap.set(tr.changes.mapPos(pos, 1), isCollapsed);
       }
 
       if (tr.docChanged) {
         blocks = scanCodeBlocks(tr.state.doc);
         const nextMap = new Map();
         for (const b of blocks) {
-          if (collapsedMap.has(b.from)) {
-            nextMap.set(b.from, collapsedMap.get(b.from));
-          } else {
-            nextMap.set(b.from, shouldAutoCollapse(b.lineCount, plugin.settings));
-          }
+          nextMap.set(
+            b.from,
+            collapsedMap.has(b.from)
+              ? collapsedMap.get(b.from)
+              : shouldAutoCollapse(b.lineCount, plugin.settings, b.unclosed)
+          );
         }
         collapsedMap = nextMap;
       }
@@ -572,36 +591,23 @@ function createLivePreviewExtension(plugin) {
       let effectTriggered = false;
       for (const effect of tr.effects) {
         if (effect.is(toggleBlockEffect)) {
-          const targetFrom = effect.value;
-          const current = collapsedMap.get(targetFrom) === true;
-          collapsedMap.set(targetFrom, !current);
+          collapsedMap.set(effect.value, !(collapsedMap.get(effect.value) === true));
           effectTriggered = true;
         } else if (effect.is(setAllBlocksEffect)) {
-          const targetState = effect.value;
-          for (const b of blocks) {
-            collapsedMap.set(b.from, targetState);
-          }
+          for (const b of blocks) collapsedMap.set(b.from, effect.value);
           effectTriggered = true;
         }
       }
 
       if (tr.docChanged || tr.selection || effectTriggered) {
-        return {
-          blocks,
-          collapsedMap,
-          decorations: buildDecorations(tr.state, blocks, collapsedMap)
-        };
+        return { blocks, collapsedMap, decorations: buildDecorations(tr.state, blocks, collapsedMap) };
       }
-
       return value;
     },
     provide: (f) => EditorView.decorations.from(f, (val) => val.decorations)
   });
 
-  return {
-    extension: codeBlockStateField,
-    setAllBlocksEffect
-  };
+  return { extension: codeBlockStateField, setAllBlocksEffect };
 }
 
 class CollapsibleTitledCodePlugin extends Plugin {
@@ -610,89 +616,183 @@ class CollapsibleTitledCodePlugin extends Plugin {
     this.applyBodyClasses();
 
     this.registerMarkdownPostProcessor((el, ctx) => {
-      const codeBlocks = el.querySelectorAll("pre > code");
-      if (!codeBlocks.length) return;
+      // 1. All rendered <pre> elements (fenced, unclosed-to-EOF, indented, callout, blockquote, raw HTML <pre>)
+      const preNodes = Array.from(el.querySelectorAll("pre"));
+      if (preNodes.length) {
+        const sectionInfo = ctx.getSectionInfo(el);
+        const sectionLines = sectionInfo ? sectionInfo.text.split("\n") : null;
+        const parsedFences = [];
 
-      const sectionInfo = ctx.getSectionInfo(el);
-      const sectionLines = sectionInfo ? sectionInfo.text.split("\n") : null;
-
-      const parsedFences = [];
-      if (sectionLines && sectionInfo) {
-        let inBlock = false;
-        let fenceChar = "";
-        let fenceLen = 0;
-        for (let i = sectionInfo.lineStart; i <= sectionInfo.lineEnd && i < sectionLines.length; i++) {
-          const line = sectionLines[i];
-          if (!inBlock) {
-            const parsed = parseFenceLine(line);
-            if (parsed) {
-              parsedFences.push({ parsed, lineNumber: i });
-              inBlock = true;
-              fenceChar = parsed.fence[0];
-              fenceLen = parsed.fence.length;
-            }
-          } else {
-            const cleaned = line.replace(PREFIX_REGEX, "");
-            const closeRegex = new RegExp(`^${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
-            if (closeRegex.test(cleaned)) {
+        if (sectionLines && sectionInfo) {
+          let inBlock = false;
+          let fenceChar = "";
+          let fenceLen = 0;
+          for (let i = sectionInfo.lineStart; i <= sectionInfo.lineEnd && i < sectionLines.length; i++) {
+            const line = sectionLines[i];
+            if (!inBlock) {
+              const parsed = parseFenceLine(line);
+              if (parsed) {
+                parsedFences.push({ parsed, lineNumber: i });
+                inBlock = true;
+                fenceChar = parsed.fence[0];
+                fenceLen = parsed.fence.length;
+              }
+            } else if (isClosingFenceLine(line, fenceChar, fenceLen)) {
               inBlock = false;
             }
           }
         }
+
+        let fenceCursor = 0;
+        preNodes.forEach((preEl) => {
+          if (preEl.classList.contains("ccb-processed") || preEl.closest(".ccb-container")) return;
+          const codeEl = preEl.querySelector("code");
+          if (codeEl && codeEl.classList.contains("language-mermaid")) return;
+          if (preEl.classList.contains("frontmatter")) return;
+
+          preEl.classList.add("ccb-processed");
+
+          const textSource = codeEl ? codeEl.textContent : preEl.textContent;
+          const rawCode = (textSource || "").replace(/\n$/, "");
+          const lineCount = rawCode ? rawCode.split("\n").length : 0;
+
+          let lang = "";
+          if (codeEl) {
+            for (const cls of Array.from(codeEl.classList)) {
+              if (cls.startsWith("language-")) {
+                lang = cls.replace("language-", "");
+                break;
+              }
+            }
+          }
+
+          const fenceEntry = parsedFences[fenceCursor++];
+          let badge = "";
+          let title = "";
+          let note = "";
+          if (fenceEntry?.parsed) {
+            if (fenceEntry.parsed.lang) lang = fenceEntry.parsed.lang;
+            if (fenceEntry.parsed.badge) badge = fenceEntry.parsed.badge;
+            if (fenceEntry.parsed.title) title = fenceEntry.parsed.title;
+            if (fenceEntry.parsed.note) note = fenceEntry.parsed.note;
+          }
+
+          const initiallyCollapsed = shouldAutoCollapse(lineCount, this.settings, false);
+
+          const container = document.createElement("div");
+          container.className =
+            "ccb-container" +
+            (initiallyCollapsed ? " ccb-collapsed" : "") +
+            (this.settings.halfWidthOnDesktop ? " ccb-half-desktop" : "");
+          if (this.settings.showCopyButton) container.classList.add("ccb-hide-native-copy");
+
+          const canEdit = Boolean(ctx.sourcePath && fenceEntry);
+          const header = buildHeaderElement({
+            badge,
+            title,
+            note,
+            lang,
+            lineCount,
+            rawCode,
+            collapsed: initiallyCollapsed,
+            settings: this.settings,
+            onToggle: () => {
+              const isNowCollapsed = container.classList.toggle("ccb-collapsed");
+              header.classList.toggle("is-collapsed", isNowCollapsed);
+              header.setAttribute("aria-expanded", isNowCollapsed ? "false" : "true");
+            },
+            onEdit: canEdit
+              ? () => {
+                  const modal = new EditCodeMetaModal(this.app, { lang, badge, title, note }, async (updates) => {
+                    const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+                    if (!(file instanceof TFile)) return;
+                    await this.app.vault.process(file, (data) => {
+                      const lines = data.split("\n");
+                      const idxLine = fenceEntry.lineNumber;
+                      if (idxLine >= 0 && idxLine < lines.length) {
+                        const parsed = parseFenceLine(lines[idxLine]);
+                        if (parsed) lines[idxLine] = buildFenceLine(parsed, updates);
+                      }
+                      return lines.join("\n");
+                    });
+                  });
+                  modal.open();
+                }
+              : null
+          });
+
+          preEl.parentNode.insertBefore(container, preEl);
+          container.appendChild(header);
+          container.appendChild(preEl);
+        });
       }
 
-      codeBlocks.forEach((codeEl, idx) => {
-        const preEl = codeEl.parentElement;
-        if (!preEl || preEl.classList.contains("ccb-processed") || preEl.closest(".ccb-container")) {
-          return;
+      // 2. Fallback for escaped / triple-single-quote / broken fences rendered as plain <p>
+      if (!this.settings.collapseEscapedBlocks) return;
+
+      const paragraphs = Array.from(el.querySelectorAll("p"));
+      for (const p of paragraphs) {
+        if (!p.isConnected || p.classList.contains("ccb-escaped-processed") || p.closest(".ccb-container")) {
+          continue;
         }
-        if (codeEl.classList.contains("language-mermaid")) {
-          return;
+        const text = p.innerText || p.textContent || "";
+        const lines = text.split("\n");
+        const parsedOpen = parseFenceLine(lines[0]);
+        if (!parsedOpen) continue;
+
+        p.classList.add("ccb-escaped-processed");
+
+        const collectedNodes = [p];
+        let bodyLines = lines.slice(1);
+        let closed = false;
+
+        if (bodyLines.length > 0 && isClosingFenceLine(bodyLines[bodyLines.length - 1], parsedOpen.fence[0], parsedOpen.fence.length)) {
+          bodyLines = bodyLines.slice(0, -1);
+          closed = true;
         }
 
-        preEl.classList.add("ccb-processed");
+        if (!closed) {
+          let sibling = p.nextElementSibling;
+          while (sibling && sibling.tagName === "P") {
+            const sibText = sibling.innerText || sibling.textContent || "";
+            const sibLines = sibText.split("\n");
+            sibling.classList.add("ccb-escaped-processed");
+            collectedNodes.push(sibling);
 
-        const rawCode = (codeEl.textContent || "").replace(/\n$/, "");
-        const lineCount = rawCode ? rawCode.split("\n").length : 0;
-
-        let lang = "";
-        for (const cls of Array.from(codeEl.classList)) {
-          if (cls.startsWith("language-")) {
-            lang = cls.replace("language-", "");
-            break;
+            const lastSibLine = sibLines[sibLines.length - 1] || "";
+            if (isClosingFenceLine(lastSibLine, parsedOpen.fence[0], parsedOpen.fence.length)) {
+              bodyLines.push("", ...sibLines.slice(0, -1));
+              closed = true;
+              break;
+            }
+            bodyLines.push("", ...sibLines);
+            sibling = sibling.nextElementSibling;
           }
         }
 
-        const fenceEntry = parsedFences[idx];
-        let badge = "";
-        let title = "";
-        let note = "";
-        if (fenceEntry && fenceEntry.parsed) {
-          if (fenceEntry.parsed.lang) lang = fenceEntry.parsed.lang;
-          if (fenceEntry.parsed.badge) badge = fenceEntry.parsed.badge;
-          if (fenceEntry.parsed.title) title = fenceEntry.parsed.title;
-          if (fenceEntry.parsed.note) note = fenceEntry.parsed.note;
-        }
+        const rawCode = bodyLines.join("\n").replace(/^\n+|\n+$/g, "");
+        const lineCount = rawCode ? rawCode.split("\n").length : 0;
+        if (lineCount === 0) continue;
 
-        const threshold = this.settings.autoCollapseThreshold;
-        const initiallyCollapsed =
-          threshold === 0 || (threshold > 0 && lineCount >= threshold);
+        const initiallyCollapsed = shouldAutoCollapse(lineCount, this.settings, true);
 
         const container = document.createElement("div");
         container.className =
-          "ccb-container" +
+          "ccb-container ccb-escaped-block" +
           (initiallyCollapsed ? " ccb-collapsed" : "") +
           (this.settings.halfWidthOnDesktop ? " ccb-half-desktop" : "");
-        if (this.settings.showCopyButton) {
-          container.classList.add("ccb-hide-native-copy");
-        }
 
-        const canEdit = Boolean(ctx.sourcePath && fenceEntry);
+        const bodyBox = document.createElement("pre");
+        bodyBox.className = "ccb-escaped-body";
+        const codeNode = document.createElement("code");
+        codeNode.textContent = rawCode;
+        bodyBox.appendChild(codeNode);
+
         const header = buildHeaderElement({
-          badge,
-          title,
-          note,
-          lang,
+          badge: parsedOpen.badge,
+          title: parsedOpen.title,
+          note: parsedOpen.note,
+          lang: parsedOpen.lang || "CODE",
           lineCount,
           rawCode,
           collapsed: initiallyCollapsed,
@@ -702,36 +802,14 @@ class CollapsibleTitledCodePlugin extends Plugin {
             header.classList.toggle("is-collapsed", isNowCollapsed);
             header.setAttribute("aria-expanded", isNowCollapsed ? "false" : "true");
           },
-          onEdit: canEdit
-            ? () => {
-                const modal = new EditCodeMetaModal(
-                  this.app,
-                  { lang, badge, title, note },
-                  async (updates) => {
-                    const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
-                    if (!(file instanceof TFile)) return;
-                    await this.app.vault.process(file, (data) => {
-                      const lines = data.split("\n");
-                      const targetIdx = fenceEntry.lineNumber;
-                      if (targetIdx >= 0 && targetIdx < lines.length) {
-                        const parsed = parseFenceLine(lines[targetIdx]);
-                        if (parsed) {
-                          lines[targetIdx] = buildFenceLine(parsed, updates);
-                        }
-                      }
-                      return lines.join("\n");
-                    });
-                  }
-                );
-                modal.open();
-              }
-            : null
+          onEdit: null
         });
 
-        preEl.parentNode.insertBefore(container, preEl);
+        p.parentNode.insertBefore(container, p);
         container.appendChild(header);
-        container.appendChild(preEl);
-      });
+        container.appendChild(bodyBox);
+        collectedNodes.forEach((n) => n.remove());
+      }
     });
 
     this.cmSetAllEffect = null;
@@ -751,10 +829,7 @@ class CollapsibleTitledCodePlugin extends Plugin {
           '```powershell badge="BADGE" title="Title" note="Short note"\n# Code here\n```\n';
         const cursor = editor.getCursor();
         editor.replaceRange(template, cursor);
-        editor.setSelection(
-          { line: cursor.line, ch: 21 },
-          { line: cursor.line, ch: 26 }
-        );
+        editor.setSelection({ line: cursor.line, ch: 21 }, { line: cursor.line, ch: 26 });
       }
     });
 
@@ -785,8 +860,7 @@ class CollapsibleTitledCodePlugin extends Plugin {
     const view = this.app.workspace.activeLeaf?.view;
     if (!view) return;
 
-    const containers = view.containerEl.querySelectorAll(".ccb-container");
-    containers.forEach((container) => {
+    view.containerEl.querySelectorAll(".ccb-container").forEach((container) => {
       container.classList.toggle("ccb-collapsed", collapse);
       const header = container.querySelector(".ccb-header");
       if (header) {
@@ -798,9 +872,7 @@ class CollapsibleTitledCodePlugin extends Plugin {
     if (this.cmSetAllEffect && view.editor && view.editor.cm) {
       try {
         view.editor.cm.dispatch({ effects: this.cmSetAllEffect.of(collapse) });
-      } catch (_e) {
-        // ignore non-CM6 views
-      }
+      } catch (_e) {}
     }
   }
 
@@ -823,112 +895,104 @@ class CollapsibleTitledCodeSettingTab extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-
     containerEl.createEl("h2", { text: "Collapsible Titled Code" });
 
     new Setting(containerEl)
+      .setName("Always collapse all code blocks")
+      .setDesc("Collapse every code block by default regardless of line count.")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.alwaysCollapseAll).onChange(async (v) => {
+          this.plugin.settings.alwaysCollapseAll = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Collapse unclosed code blocks (EOF)")
+      .setDesc("Also collapse code blocks without a closing fence (such as Excalidraw scripts).")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.collapseUnclosedBlocks).onChange(async (v) => {
+          this.plugin.settings.collapseUnclosedBlocks = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Collapse escaped / triple-quote fences")
+      .setDesc("Also collapse blocks where fences were escaped or written with '''lang.")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.collapseEscapedBlocks).onChange(async (v) => {
+          this.plugin.settings.collapseEscapedBlocks = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
       .setName("Half-width desktop cards when collapsed")
-      .setDesc(
-        "Render collapsed code blocks at ~50% width on desktop so two cards can sit side-by-side. Expanding restores full width."
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.halfWidthOnDesktop)
-          .onChange(async (value) => {
-            this.plugin.settings.halfWidthOnDesktop = value;
-            await this.plugin.saveSettings();
-          })
+      .setDesc("Render collapsed code blocks at ~50% width on desktop so two cards can sit side-by-side.")
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.halfWidthOnDesktop).onChange(async (v) => {
+          this.plugin.settings.halfWidthOnDesktop = v;
+          await this.plugin.saveSettings();
+        })
       );
 
     new Setting(containerEl)
       .setName("Auto-collapse line threshold")
-      .setDesc(
-        "Automatically collapse code blocks with at least this many lines. Use 0 to collapse all, or -1 to disable."
-      )
+      .setDesc("Used only when 'Always collapse all code blocks' is turned off (0 = all, -1 = off).")
       .addText((text) =>
-        text
-          .setPlaceholder("15")
-          .setValue(String(this.plugin.settings.autoCollapseThreshold))
-          .onChange(async (value) => {
-            const num = parseInt(value, 10);
-            if (!Number.isNaN(num)) {
-              this.plugin.settings.autoCollapseThreshold = num;
-              await this.plugin.saveSettings();
-            }
-          })
+        text.setValue(String(this.plugin.settings.autoCollapseThreshold)).onChange(async (v) => {
+          const num = parseInt(v, 10);
+          if (!Number.isNaN(num)) {
+            this.plugin.settings.autoCollapseThreshold = num;
+            await this.plugin.saveSettings();
+          }
+        })
       );
 
     new Setting(containerEl)
       .setName("Show inline edit button")
-      .setDesc("Display an edit button on the header bar to update badge, title, and note.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.showEditButton)
-          .onChange(async (value) => {
-            this.plugin.settings.showEditButton = value;
-            await this.plugin.saveSettings();
-          })
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showEditButton).onChange(async (v) => {
+          this.plugin.settings.showEditButton = v;
+          await this.plugin.saveSettings();
+        })
       );
 
     new Setting(containerEl)
       .setName("Show line count")
-      .setDesc("Display the total line count on the header bar.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.showLineCount)
-          .onChange(async (value) => {
-            this.plugin.settings.showLineCount = value;
-            await this.plugin.saveSettings();
-          })
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showLineCount).onChange(async (v) => {
+          this.plugin.settings.showLineCount = v;
+          await this.plugin.saveSettings();
+        })
       );
 
     new Setting(containerEl)
       .setName("Show badge")
-      .setDesc("Display a customizable badge or language tag on the header bar.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.showLanguageBadge)
-          .onChange(async (value) => {
-            this.plugin.settings.showLanguageBadge = value;
-            await this.plugin.saveSettings();
-          })
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showLanguageBadge).onChange(async (v) => {
+          this.plugin.settings.showLanguageBadge = v;
+          await this.plugin.saveSettings();
+        })
       );
 
     new Setting(containerEl)
       .setName("Show copy button")
-      .setDesc("Allow copying code directly from the header bar, even while collapsed.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.showCopyButton)
-          .onChange(async (value) => {
-            this.plugin.settings.showCopyButton = value;
-            await this.plugin.saveSettings();
-          })
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.showCopyButton).onChange(async (v) => {
+          this.plugin.settings.showCopyButton = v;
+          await this.plugin.saveSettings();
+        })
       );
 
     new Setting(containerEl)
       .setName("Enable in Live Preview")
-      .setDesc("Render headers and collapse controls in CodeMirror 6 Live Preview mode.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.enableLivePreview)
-          .onChange(async (value) => {
-            this.plugin.settings.enableLivePreview = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("Fallback title")
-      .setDesc("Optional title when no custom badge or title is specified.")
-      .addText((text) =>
-        text
-          .setPlaceholder("Leave empty for compact view")
-          .setValue(this.plugin.settings.defaultTitleFallback)
-          .onChange(async (value) => {
-            this.plugin.settings.defaultTitleFallback = value.trim();
-            await this.plugin.saveSettings();
-          })
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.enableLivePreview).onChange(async (v) => {
+          this.plugin.settings.enableLivePreview = v;
+          await this.plugin.saveSettings();
+        })
       );
   }
 }
