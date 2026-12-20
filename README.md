@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Obsidian](https://img.shields.io/badge/Obsidian-1.0+-7C3AED.svg)](https://obsidian.md)
-[![Version](https://img.shields.io/badge/plugin-v1.2.0-success.svg)](plugins/collapsible-titled-code/manifest.json)
+[![Release](https://img.shields.io/github/v/tag/leha-os/obsidian-toolkit?filter=collapsible-titled-code-v*&label=plugin)](https://github.com/leha-os/obsidian-toolkit/tags)
 
 Personal Obsidian plugins and utilities.
 

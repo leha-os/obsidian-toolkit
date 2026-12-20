@@ -1,0 +1,15 @@
+﻿name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node -e "const fs=require('fs'); JSON.parse(fs.readFileSync('plugins/collapsible-titled-code/manifest.json','utf8'));"
+      - run: node --check plugins/collapsible-titled-code/main.js
+
