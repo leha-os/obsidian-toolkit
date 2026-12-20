@@ -1,4 +1,4 @@
-﻿# Obsidian Toolkit
+# Obsidian Toolkit
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Obsidian](https://img.shields.io/badge/Obsidian-1.0+-7C3AED.svg)](https://obsidian.md)
@@ -6,7 +6,9 @@
 
 Personal Obsidian plugins and utilities.
 
-- `plugins/collapsible-titled-code` — Collapsible code blocks with custom badges, titles, and notes.
+## Plugins
+
+- `plugins/collapsible-titled-code` (v1.7.0) - Auto-collapses standard, unclosed (EOF), and escaped code blocks into compact cards with custom badges, 1-2 line notes, 2-column desktop collapse, adjustable code font size, local Google Drive image galleries, mobile thumbnail cache, and folder reveal.
 
 ## License
 
